@@ -112,29 +112,37 @@ _TRANSACTION_AFTER_BEGIN = frozenset({'WORK', 'TRAN', 'TRANSACTION', 'ISOLATION'
 _BLOCK_BEGIN_REST = re.compile('(?:(?:TRY|CATCH|ATOMIC|NOT\\s+ATOMIC)\\b(?!\\s*:))?', re.I)
 _BLOCK_END = re.compile('END\\b(?:\\s+(?:TRY|CATCH|IF|WHILE|LOOP|REPEAT|CASE|FOR)\\b)?', re.I)
 
+_SPACE = re.compile('\\s*')
+_BLOCK_BEGIN = re.compile('BEGIN\\b', re.I)
+_BEGIN_FOLLOWING = re.compile('(\\w+)(\\s*:)?(?:\\s+(\\w+))?')
+
 def _strip_block_keywords(part: str) -> str:
     """``part`` without the block keywords at its start (BEGIN of a block, BEGIN TRY,
-    BEGIN NOT ATOMIC, END, END TRY, END IF and the like), stripped of whitespace."""
+    BEGIN NOT ATOMIC, END, END TRY, END IF and the like), stripped of whitespace.
+
+    Moves a position through ``part`` rather than slicing it at every keyword, so a long
+    run of block keywords takes linear time."""
     text = part.strip()
+    pos = 0
     while True:
-        m = re.match('BEGIN\\b', text, re.I)
+        m = _BLOCK_BEGIN.match(text, pos)
         if m:
-            rest = text[m.end():].strip()
-            if not rest:
-                return text  # a bare BEGIN starts a transaction
+            rest = _SPACE.match(text, m.end()).end()
+            if rest == len(text):
+                return text[pos:]  # a bare BEGIN starts a transaction
             # A transaction word, unless it is a T-SQL label ("work: ...").
-            w = re.match('(\\w+)(\\s*:)?(?:\\s+(\\w+))?', rest)
+            w = _BEGIN_FOLLOWING.match(text, rest)
             if w and not w.group(2):
                 following = w.group(1).upper()
                 if following in _TRANSACTION_AFTER_BEGIN or (following == 'NOT' and (w.group(3) or '').upper() != 'ATOMIC'):
-                    return text
-            text = rest[_BLOCK_BEGIN_REST.match(rest).end():].strip()
+                    return text[pos:]
+            pos = _SPACE.match(text, _BLOCK_BEGIN_REST.match(text, rest).end()).end()
             continue
-        m = _BLOCK_END.match(text)
+        m = _BLOCK_END.match(text, pos)
         if m:
-            text = text[m.end():].strip()
+            pos = _SPACE.match(text, m.end()).end()
             continue
-        return text
+        return text[pos:]
 
 def _is_word_char(ch: str, dialect: str) -> bool:
     if dialect == 'sqlserver' and ch.isspace():
@@ -150,9 +158,11 @@ def _neutralise(sql: str, dialect: str, run_conditional_comments: bool=True) -> 
     in_mysql_code_comment = False
     while i < n:
         c = sql[i]
-        if _is_word_char(c, dialect):
+        if _is_word_char(c, dialect) and not (dialect == 'postgres' and c == '$' and _dollar_tag(sql, i)):
             # Whole words (identifiers, keywords, numbers), so a $ or # inside one is not
-            # taken for a quote or comment.
+            # taken for a quote or comment. A dollar-quote tag at the start is not a word:
+            # it is handled below, before the word scan, which would otherwise walk the rest
+            # of a long run of $ at every tag.
             j = i + 1
             while j < n and _is_word_char(sql[j], dialect):
                 j += 1
@@ -167,14 +177,11 @@ def _neutralise(sql: str, dialect: str, run_conditional_comments: bool=True) -> 
                     k = _pg_string_continues(sql, i)
                 out.append(" 's'")
                 continue
-            if dialect == 'postgres' and c == '$' and _dollar_tag(sql, i):
-                pass  # handled below as a dollar quote
-            else:
-                # $, #, @ and non-letters inside a word become _, so sqlparse can't read
-                # them as a placeholder or comment.
-                out.append(''.join(ch if ch.isalnum() else '_' for ch in word))
-                i = j
-                continue
+            # $, #, @ and non-letters inside a word become _, so sqlparse can't read
+            # them as a placeholder or comment.
+            out.append(''.join(ch if ch.isalnum() else '_' for ch in word))
+            i = j
+            continue
         if sql.startswith('--', i) and (dialect != 'mysql' or i + 2 >= n or ord(sql[i + 2]) <= 32 or sql[i + 2] == '\x7f'):
             i = _line_end(sql, i, dialect)
             out.append(' ')

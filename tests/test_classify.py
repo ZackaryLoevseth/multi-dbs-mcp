@@ -1,5 +1,6 @@
 import pytest
 
+from db_mcp.safety import classify
 from db_mcp.safety.classify import classify_sql
 from db_mcp.safety.guards import statement_count
 
@@ -263,3 +264,85 @@ def test_do_block_inside_a_transaction_is_not_read():
 )
 def test_reads_with_write_like_words_stay_read(engine, sql):
     assert classify_sql(sql, engine).sql_class == "read"
+
+
+def test_long_dollar_run_is_scanned_in_linear_time(monkeypatch):
+    # Each $$ used to make the word scan walk the rest of the run (quadratic): about
+    # two million character checks for this input instead of a few per character.
+    calls = 0
+    real = classify._is_word_char
+
+    def counting(ch, dialect):
+        nonlocal calls
+        calls += 1
+        return real(ch, dialect)
+
+    monkeypatch.setattr(classify, "_is_word_char", counting)
+    sql = "SELECT " + "$$$$" * 1000
+    assert classify_sql(sql, "postgres").sql_class == "read"
+    assert statement_count(sql, "postgres") == 1
+    assert calls < 20 * len(sql)
+
+
+@pytest.mark.parametrize(
+    "sql, expected_class, expected_count",
+    [
+        ("SELECT $tag$UPDATE t SET a = 1$tag$", "read", 1),
+        ("SELECT $1", "read", 1),
+        ("SELECT a$b$ FROM t; UPDATE t SET a = 1", "write", 2),
+        ("SELECT $$a$$; UPDATE t SET a = 1", "write", 2),
+    ],
+)
+def test_dollar_quotes_and_dollar_words(sql, expected_class, expected_count):
+    assert classify_sql(sql, "postgres").sql_class == expected_class
+    assert statement_count(sql, "postgres") == expected_count
+
+
+def test_dollar_word_does_not_open_a_dollar_quote():
+    # "a$$" is an identifier, so the semicolon after it ends the statement.
+    sql = "SELECT a$$; DROP TABLE t; $$"
+    result = classify_sql(sql, "postgres")
+    assert result.sql_class != "read"
+    assert "ddl" in result.statements
+
+
+def test_long_run_of_block_keywords_is_not_copied_at_every_keyword(monkeypatch):
+    # Taking block keywords off the start of a part used to copy the rest of the part
+    # at every keyword (quadratic). Count the characters of each new string the block
+    # patterns are given: about 1000 times the input before, a few times it now.
+    copied = 0
+
+    class Counting:
+        def __init__(self, pattern):
+            self.pattern = pattern
+            self.prev = None
+
+        def match(self, string, pos=0):
+            nonlocal copied
+            if string is not self.prev:
+                self.prev = string
+                copied += len(string)
+            return self.pattern.match(string, pos)
+
+    monkeypatch.setattr(classify, "_BLOCK_BEGIN_REST", Counting(classify._BLOCK_BEGIN_REST))
+    monkeypatch.setattr(classify, "_BLOCK_END", Counting(classify._BLOCK_END))
+    sql = "BEGIN TRY " * 1000 + "END " * 1000 + "SELECT 1"
+    assert classify_sql(sql, "postgres").sql_class == "read"
+    assert copied < 10 * len(sql)
+
+
+@pytest.mark.parametrize(
+    "part, expected",
+    [
+        ("", ""),
+        ("\u00a0 BEGIN \u3000", "BEGIN"),
+        ("END BEGIN", "BEGIN"),
+        ("END BEGIN WORK", "BEGIN WORK"),
+        ("BEGIN TRY BEGIN NOT DEFERRABLE", "BEGIN NOT DEFERRABLE"),
+        ("BEGIN NOT ATOMIC UPDATE t SET a = 1", "UPDATE t SET a = 1"),
+        ("begin try work: SELECT 1", "work: SELECT 1"),
+        ("END TRY END IF end SELECT 1", "SELECT 1"),
+    ],
+)
+def test_strip_block_keywords(part, expected):
+    assert classify._strip_block_keywords(part) == expected
